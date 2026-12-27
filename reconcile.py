@@ -81,6 +81,12 @@ class Config:
         self.caddy_dir: Path = Path(raw["caddy_dir"])    # e.g. /etc/caddy/preview
         self.state_dir: Path = Path(raw["state_dir"]).expanduser()
         self.env: dict = raw.get("env", {})         # extra container env vars
+        # Passed to docker build. They stay in the image history, so nothing secret.
+        self.build_args: dict = raw.get("build_args", {})
+        for name, value in self.build_args.items():
+            if re.fullmatch(r"__\w+__", value):
+                # Stop here: a failed build would mark the commit bad and not be retried.
+                raise ValueError(f"{path}: fill in build_args.{name} (still {value})")
         self.data_mount: str | None = raw.get("data_mount")  # e.g. /app/data
         self.memory: str = raw.get("memory", "1g")
         self.cpus: str = raw.get("cpus", "1")
@@ -191,8 +197,9 @@ def build_image(cfg: Config, pr: int, sha: str) -> str | None:
         sha = fetched
     tag = cfg.image(pr, sha)
     archive = subprocess.Popen(git + ["archive", "FETCH_HEAD"], stdout=subprocess.PIPE)
+    build_args = [a for k, v in cfg.build_args.items() for a in ("--build-arg", f"{k}={v}")]
     build = subprocess.run(
-        ["docker", "build", "-t", tag,
+        ["docker", "build", "-t", tag, *build_args,
          "--label", f"pr-preview.project={cfg.project}", "-"],
         stdin=archive.stdout, capture_output=True, text=True,
     )
