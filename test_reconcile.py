@@ -11,7 +11,7 @@ import reconcile
 from reconcile import Config, write_caddy_block
 
 
-class GateTest(unittest.TestCase):
+class ReconcilerTestCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -32,6 +32,8 @@ class GateTest(unittest.TestCase):
         }))
         return Config(str(path))
 
+
+class GateTest(ReconcilerTestCase):
     def test_cookie_must_match_exactly(self):
         cfg = self.config("0123abcd")
         write_caddy_block(cfg, 7)
@@ -86,6 +88,72 @@ class GateTest(unittest.TestCase):
             reconcile.reconcile(cfg)
         comment.assert_not_called()
         self.assertFalse((self.dir / "state.json").exists())
+
+
+class IndexTest(ReconcilerTestCase):
+    SHA, OLD = "a" * 40, "b" * 40
+
+    def publish(self, containers: dict, failed: dict | None = None, title: str = "A title",
+                index: bool = True) -> str:
+        cfg = self.config("0123abcd")
+        if index:
+            (self.dir / "index.json").write_text(json.dumps({
+                "host": "index.preview.example.test", "index_key": "indexkey",
+                "dir": str(self.dir),
+            }))
+        prs = {7: {"sha": self.SHA, "branch": "b", "title": title}}
+        with (mock.patch.object(reconcile, "running_previews", return_value=containers),
+              mock.patch.object(reconcile, "try_run") as self.reload):
+            reconcile.publish_index(cfg, prs, failed or {})
+        page = self.dir / "www" / "index.html"
+        return page.read_text() if page.exists() else ""
+
+    def container(self, sha: str, state: str = "running") -> dict:
+        return {7: {"sha": sha, "state": state, "created": "2026-12-27 13:43:02 -0500 EST"}}
+
+    def test_running_preview_links_to_pr_and_preview(self):
+        page = self.publish(self.container(self.SHA))
+        self.assertIn("https://github.com/example/demo/pull/7", page)
+        self.assertIn("https://demo-pr-7.preview.example.test/?pp=0123abcd", page)
+        self.assertIn("2026-12-27 18:43 UTC", page)
+        self.assertNotIn("still serving", page)
+
+    def test_failed_build_still_links_to_the_old_version(self):
+        page = self.publish(self.container(self.OLD), {"7": self.SHA})
+        self.assertIn("deploy failed", page)
+        self.assertIn("still serving <code>bbbbbbb</code>", page)
+        self.assertIn("Open preview", page)
+
+    def test_no_preview_link_when_nothing_is_running(self):
+        for containers in ({}, self.container(self.SHA, "exited")):
+            with self.subTest(containers=containers):
+                self.assertNotIn("?pp=", self.publish(containers))
+
+    def test_escapes_titles(self):
+        page = self.publish({}, title="<script>alert(1)</script>")
+        self.assertNotIn("<script>alert", page)
+        self.assertIn("&lt;script&gt;alert", page)
+
+    def test_keeps_other_projects_and_reloads_caddy_only_once(self):
+        self.publish({})
+        self.reload.assert_called_once()
+        (self.dir / "status" / "other.json").write_text(json.dumps({
+            "project": "other", "repo": "example/other", "previews": [],
+            "checked": "2026-12-27T00:00:00+00:00"}))
+        page = self.publish({})
+        self.reload.assert_not_called()
+        self.assertIn("example/other", page)
+        self.assertIn("No open PRs", page)
+
+    def test_gate_uses_the_index_key(self):
+        self.publish(self.container(self.SHA))
+        block = (self.dir / "00-index.caddy").read_text()
+        self.assertIn("pp=indexkey; Path=/", block)
+        self.assertNotIn("0123abcd", block)
+
+    def test_no_index_config_means_no_page(self):
+        self.assertEqual(self.publish({}, index=False), "")
+        self.assertFalse((self.dir / "00-index.caddy").exists())
 
 
 if __name__ == "__main__":

@@ -12,7 +12,9 @@ and the configured caddy reload command (sudo systemctl reload caddy).
 """
 
 import fcntl
+import html
 import json
+import os
 import re
 import subprocess
 import sys
@@ -43,9 +45,17 @@ def try_run(cmd: list[str], **kw) -> subprocess.CompletedProcess | None:
 # ---------------------------------------------------------------- config
 
 
+def check_key(path: str | Path, name: str, key: str) -> str:
+    """Gate keys go unescaped into URLs, a cookie, a regex and the Caddyfile."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
+        raise ValueError(f"{path}: {name} may contain only letters, digits, '-' and '_'")
+    return key
+
+
 class Config:
     def __init__(self, path: str):
         raw = json.loads(Path(path).read_text())
+        self.index_config: Path = Path(path).with_name("index.json")
         self.project: str = raw["project"]          # e.g. "officer-votes"
         self.repo: str = raw["repo"]                # e.g. "neolefty/officer-votes"
         # Hostname per PR; {project} and {pr} are substituted. Keep it to one
@@ -74,10 +84,7 @@ class Config:
             raise ValueError(f"host_template {self.host_template!r} is invalid: {e!r}") from e
         self.port_base: int = raw["port_base"]      # e.g. 4000 -> PR 123 gets 4123
         self.internal_port: int = raw["internal_port"]  # container port, e.g. 8080
-        self.preview_key: str = raw["preview_key"]  # cookie-gate secret
-        # The key goes unescaped into URLs, a cookie, a regex and the Caddyfile.
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", self.preview_key):
-            raise ValueError(f"{path}: preview_key may contain only letters, digits, '-' and '_'")
+        self.preview_key: str = check_key(path, "preview_key", raw["preview_key"])
         self.caddy_dir: Path = Path(raw["caddy_dir"])    # e.g. /etc/caddy/preview
         self.state_dir: Path = Path(raw["state_dir"]).expanduser()
         self.env: dict = raw.get("env", {})         # extra container env vars
@@ -123,17 +130,19 @@ class Config:
 
 
 def open_prs(cfg: Config) -> dict[int, dict]:
-    """Open non-fork PRs as {number: {"sha": ..., "branch": ...}}."""
+    """Open non-fork PRs as {number: {"sha": ..., "branch": ..., "title": ...}}."""
     out = run([
         "gh", "pr", "list", "--repo", cfg.repo, "--state", "open", "--limit", "100",
-        "--json", "number,headRefOid,headRefName,isCrossRepository",
+        "--json", "number,title,headRefOid,headRefName,isCrossRepository",
     ]).stdout
     prs = {}
     for pr in json.loads(out):
         if pr["isCrossRepository"]:
             log(f"PR #{pr['number']}: skipping fork PR (never auto-deployed)")
             continue
-        prs[pr["number"]] = {"sha": pr["headRefOid"], "branch": pr["headRefName"]}
+        prs[pr["number"]] = {
+            "sha": pr["headRefOid"], "branch": pr["headRefName"], "title": pr["title"],
+        }
     return prs
 
 
@@ -162,16 +171,16 @@ def upsert_comment(cfg: Config, pr: int, body: str) -> None:
 
 
 def running_previews(cfg: Config) -> dict[int, dict]:
-    """Existing preview containers as {pr: {"sha": ..., "state": ...}}."""
+    """Existing preview containers as {pr: {"sha": ..., "state": ..., "created": ...}}."""
     out = run([
         "docker", "ps", "-a",
         "--filter", f"label=pr-preview.project={cfg.project}",
-        "--format", '{{.Label "pr-preview.pr"}}\t{{.Label "pr-preview.sha"}}\t{{.State}}',
+        "--format", '{{.Label "pr-preview.pr"}}\t{{.Label "pr-preview.sha"}}\t{{.State}}\t{{.CreatedAt}}',
     ]).stdout
     actual = {}
     for line in out.splitlines():
-        pr, sha, state = line.split("\t")
-        actual[int(pr)] = {"sha": sha, "state": state}
+        pr, sha, state, created = line.split("\t")
+        actual[int(pr)] = {"sha": sha, "state": state, "created": created}
     return actual
 
 
@@ -238,23 +247,21 @@ def remove_preview(cfg: Config, pr: int) -> None:
 
 # ---------------------------------------------------------------- caddy
 
-# The gate cookie is deliberately not HttpOnly: the app reads it so links it
-# hands out (e.g. an invite link) can carry ?pp=<key> and open on other devices.
 # The redirect names the host because a bare path like //other.example would leave the site.
 CADDY_TMPL = """\
 # managed by pr-preview reconciler -- do not edit (regenerated each deploy)
 {host} {{
 \t@withkey query pp={key}
 \thandle @withkey {{
-\t\theader +Set-Cookie "pp={key}; Path=/; Max-Age=2592000; Secure; SameSite=Lax"
+\t\theader +Set-Cookie "pp={key}; Path=/; Max-Age=2592000; Secure; SameSite=Lax{cookie_attrs}"
 \t\tredir * https://{host}{{path}}
 \t}}
 \t@unlocked header_regexp Cookie `(^|; )pp={key}(;|$)`
 \thandle @unlocked {{
-\t\treverse_proxy localhost:{port}
+{body}
 \t}}
 \thandle {{
-\t\trespond "PR preview gate: open the preview link from the pull request comment (it carries ?pp=<key>)." 401
+\t\trespond "{hint}" 401
 \t}}
 }}
 """
@@ -262,12 +269,188 @@ CADDY_TMPL = """\
 
 def write_caddy_block(cfg: Config, pr: int) -> bool:
     """Write the per-PR Caddy site block. Returns True if the file changed."""
-    content = CADDY_TMPL.format(host=cfg.host(pr), key=cfg.preview_key, port=cfg.port(pr))
-    path = cfg.caddy_file(pr)
+    # The gate cookie is deliberately not HttpOnly: the app reads it so links it
+    # hands out (e.g. an invite link) can carry ?pp=<key> and open on other devices.
+    content = CADDY_TMPL.format(
+        host=cfg.host(pr), key=cfg.preview_key, cookie_attrs="",
+        body=f"\t\treverse_proxy localhost:{cfg.port(pr)}",
+        hint="PR preview gate: open the preview link from the pull request comment "
+             "(it carries ?pp=<key>).",
+    )
+    return write_if_changed(cfg.caddy_file(pr), content)
+
+
+def write_if_changed(path: Path, content: str) -> bool:
     if path.exists() and path.read_text() == content:
         return False
     path.write_text(content)
     return True
+
+
+# ---------------------------------------------------------------- index page
+
+# One static page lists every project's previews. Each project's run saves its
+# own status file, then renders the page from all of them. No index.json next to
+# the project config means no index page.
+
+
+class IndexConfig:
+    def __init__(self, path: Path):
+        raw = json.loads(path.read_text())
+        self.host: str = raw["host"]    # e.g. "index.preview.beechersoftware.com"
+        if not re.fullmatch(r"[A-Za-z0-9.-]+", self.host):
+            raise ValueError(f"{path}: invalid host {self.host!r}")
+        self.key: str = check_key(path, "index_key", raw["index_key"])
+        self.dir: Path = Path(raw["dir"])   # holds status/ and www/
+
+
+def write_atomic(path: Path, content: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(content)
+    os.replace(tmp, path)
+
+
+def project_status(cfg: Config, prs: dict[int, dict], failed: dict[str, str]) -> dict:
+    """What the index page needs to know about one project."""
+    containers = running_previews(cfg)
+    previews = []
+    for pr, info in sorted(prs.items(), reverse=True):
+        container = containers.get(pr)
+        running = bool(container) and container["state"] == "running"
+        if failed.get(str(pr)) == info["sha"]:
+            status = "deploy failed"
+        elif running:
+            status = "running"
+        else:
+            status = container["state"] if container else "not deployed"
+        previews.append({
+            "pr": pr, "title": info["title"], "branch": info["branch"],
+            "sha": info["sha"], "status": status,
+            # A failed build leaves the previous version up, so link to it.
+            "url": cfg.url(pr) if running else None,
+            "live_sha": container["sha"] if running else None,
+            # Docker prints "2026-12-27 13:43:02 -0500 EST"; drop the zone name.
+            "deployed": datetime.strptime(
+                " ".join(container["created"].split()[:3]), "%Y-%m-%d %H:%M:%S %z"
+            ).isoformat() if running else None,
+        })
+    return {
+        "project": cfg.project, "repo": cfg.repo, "previews": previews,
+        "checked": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
+INDEX_TMPL = """\
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="60">
+<meta name="robots" content="noindex">
+<title>PR previews</title>
+<style>
+:root { color-scheme: light dark; --dim: light-dark(#5c6470, #a0a8b4);
+  --line: light-dark(#d9dde3, #363c45); --link: light-dark(#0b57d0, #8ab4f8);
+  --good: light-dark(#17703a, #6fcf8e); --bad: light-dark(#b3261e, #ff9a91); }
+body { font: 16px/1.5 system-ui, sans-serif; max-width: 46rem; margin: 0 auto;
+  padding: 1.5rem 1rem 3rem; background: light-dark(#fff, #16191d);
+  color: light-dark(#1c2026, #e6e9ed); }
+h1 { font-size: 1.5rem; margin: 0; }
+section { margin-top: 2rem; }
+header { display: flex; flex-wrap: wrap; gap: 0 1rem; align-items: baseline;
+  justify-content: space-between; border-bottom: 1px solid var(--line); }
+h2 { font-size: 1.15rem; margin: 0; }
+a { color: var(--link); }
+ul { list-style: none; margin: 0; padding: 0; }
+li { display: flex; flex-wrap: wrap; gap: .25rem 1rem; align-items: center;
+  justify-content: space-between; padding: .75rem 0; border-bottom: 1px solid var(--line); }
+li > div { flex: 1 1 18rem; min-width: 0; overflow-wrap: anywhere; }
+.meta, .empty { color: var(--dim); font-size: .875rem; }
+.empty { margin: .75rem 0; }
+.good { color: var(--good); }
+.bad, .stale { color: var(--bad); font-weight: 600; }
+.open { padding: .5rem .9rem; border: 1px solid var(--link); border-radius: .4rem;
+  text-decoration: none; }
+</style>
+</head>
+<body>
+<h1>PR previews</h1>
+{sections}
+<script>
+// Ages are worked out here so they stay right even if the timers stop.
+for (const el of document.querySelectorAll("time")) {
+  const min = Math.floor((Date.now() - new Date(el.dateTime)) / 60000);
+  el.title = new Date(el.dateTime).toLocaleString();
+  el.textContent = min < 1 ? "just now" : min < 60 ? min + " min ago"
+    : min < 2880 ? Math.floor(min / 60) + " h ago" : Math.floor(min / 1440) + " days ago";
+  if (el.classList.contains("checked") && min >= 15) el.parentElement.classList.add("stale");
+}
+</script>
+</body>
+</html>
+"""
+
+
+def time_tag(iso: str, cls: str = "") -> str:
+    when = datetime.fromisoformat(iso).astimezone(timezone.utc)
+    return f'<time class="{cls}" datetime="{iso}">{when:%Y-%m-%d %H:%M} UTC</time>'
+
+
+def render_index(statuses: list[dict]) -> str:
+    esc = html.escape  # titles and branch names are free text from GitHub
+    sections = []
+    for st in sorted(statuses, key=lambda st: st["project"]):
+        repo_url = f"https://github.com/{esc(st['repo'])}"
+        items = []
+        for p in st["previews"]:
+            details = [f'<span class="{"good" if p["status"] == "running" else "bad"}">'
+                       f'{esc(p["status"])}</span>',
+                       esc(p["branch"]), f'<code>{esc(p["sha"][:7])}</code>']
+            if p["url"]:
+                if p["live_sha"] != p["sha"]:
+                    details.append(f'still serving <code>{esc(p["live_sha"][:7])}</code>')
+                details.append(f'deployed {time_tag(p["deployed"])}')
+            link = (f'<a class="open" rel="noreferrer" href="{esc(p["url"])}" '
+                    f'aria-label="Open preview of PR {p["pr"]}">Open preview</a>'
+                    if p["url"] else "")
+            items.append(
+                f'<li><div><a href="{repo_url}/pull/{p["pr"]}">#{p["pr"]} {esc(p["title"])}</a>'
+                f'<br><span class="meta">{" · ".join(details)}</span></div>{link}</li>')
+        body = f"<ul>{''.join(items)}</ul>" if items else '<p class="empty">No open PRs</p>'
+        sections.append(
+            f'<section><header><h2><a href="{repo_url}">{esc(st["project"])}</a></h2>'
+            f'<span class="meta">checked {time_tag(st["checked"], "checked")}</span></header>'
+            f"{body}</section>")
+    return INDEX_TMPL.replace("{sections}", "\n".join(sections))
+
+
+def publish_index(cfg: Config, prs: dict[int, dict], failed: dict[str, str]) -> None:
+    """Save this project's status and re-render the page listing all projects."""
+    if not cfg.index_config.exists():
+        return
+    index = IndexConfig(cfg.index_config)
+    status_dir, www = index.dir / "status", index.dir / "www"
+    status_dir.mkdir(exist_ok=True)
+    www.mkdir(exist_ok=True)
+    # Projects reconcile independently; the lock keeps an older render from
+    # replacing a newer one.
+    with open(index.dir / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        write_atomic(status_dir / f"{cfg.project}.json",
+                     json.dumps(project_status(cfg, prs, failed), indent=2))
+        statuses = [json.loads(f.read_text()) for f in status_dir.glob("*.json")]
+        write_atomic(www / "index.html", render_index(statuses))
+        block = CADDY_TMPL.format(
+            host=index.host, key=index.key, cookie_attrs="; HttpOnly",
+            body=f"\t\theader Cache-Control no-cache\n\t\troot * {www}\n\t\tfile_server",
+            hint="PR preview index: open the link that carries ?pp=<key>.",
+        )
+        if write_if_changed(cfg.caddy_dir / "00-index.caddy", block):
+            if try_run(cfg.caddy_reload) is None:
+                log("WARNING: caddy reload failed; index site block is not live")
+            else:
+                log(f"index page live at {index.host}")
 
 
 # ---------------------------------------------------------------- reconcile
@@ -335,6 +518,11 @@ def reconcile(cfg: Config) -> None:
         capture_output=True,
     )
     state_file.write_text(json.dumps(state, indent=2))
+
+    try:
+        publish_index(cfg, desired, state["failed"])
+    except Exception as e:  # the page is a convenience; never fail a deploy over it
+        log(f"WARNING: index page not updated: {e!r}")
 
 
 def main() -> int:

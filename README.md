@@ -28,6 +28,7 @@ Each run:
    `git archive | docker build -`, starts a resource-capped container, writes
    a Caddy site block, and upserts the sticky PR comment.
 5. Reloads Caddy if any site block changed; prunes unused preview images.
+6. Updates the index page (below).
 
 There is no webhook, runner, or daemon — just `gh`, `git`, `docker`, and one
 timer. A SHA that fails to build is recorded in the state dir and not retried
@@ -84,19 +85,36 @@ test apps; don't point previews at anything that trusts cookies on
 `beechersoftware.com`. Full isolation would need a separate registrable domain
 for previews (ideally on the Public Suffix List).
 
+## Index page
+
+`https://index.preview.beechersoftware.com/?pp=<index key>` lists every project's
+open PRs with their status and links to the PR and the preview. It is a static
+file: each project's run writes `/var/lib/pr-preview/status/<project>.json`, then
+renders `/var/lib/pr-preview/www/index.html` from all of those files, and Caddy
+serves it. "Checked" turns red after 15 minutes without a finished run, which
+means a stuck timer, a failing run or a very long build.
+
+The page links to every preview with its key, private repos included, so it has
+the same cookie gate with a key of its own, in `/etc/pr-preview/index.json`.
+`setup-root.sh` creates that file and prints the keyed link each time it runs.
+Without that file there is no index page. After retiring a project, delete its
+status file to drop it from the page.
+
 ## Files
 
 | File | Purpose | Installed to |
 |---|---|---|
 | `reconcile.py` | the reconciler (Python stdlib only) | `/opt/pr-preview/` |
 | `config.<project>.json` | per-project settings template | `/etc/pr-preview/<project>.json` |
+| `config.index.json` | index page settings template | `/etc/pr-preview/index.json` |
 | `pr-preview@.service` / `.timer` | systemd template units, instance = project | `/etc/systemd/system/` |
-| `test_reconcile.py` | tests for the access gate | not installed |
+| `test_reconcile.py` | tests for the access gate and index page | not installed |
 | `setup-root.sh` | idempotent one-time root install | run via `sudo` |
 
 Host-side pieces created by setup: `/etc/caddy/preview/` (reconciler-writable
 site blocks, imported by one line appended to `/etc/caddy/Caddyfile`), a
-sudoers rule allowing only `systemctl reload caddy`, and the state dir
+sudoers rule allowing only `systemctl reload caddy`, `/var/lib/pr-preview/` (index
+page), and the state dir
 `~/.local/state/pr-preview/<project>/` (bare clone, lock, failed-build list).
 
 ## Host requirements
