@@ -3,7 +3,7 @@
 
 Converges running Docker containers + Caddy site blocks to match the set of
 open (non-fork) PRs on a GitHub repo. Designed to run periodically from a
-systemd timer as an unprivileged user. See scripts/preview/README.md.
+systemd timer as an unprivileged user. See README.md.
 
 Usage: reconcile.py /etc/pr-preview/<project>.json
 

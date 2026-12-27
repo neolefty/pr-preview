@@ -3,11 +3,14 @@
 Every open (non-fork) PR on a participating repo gets a live test instance at
 `https://<project>-pr-<number>.preview.beechersoftware.com/?pp=<key>`, linked
 from a sticky comment on the PR. One reconciler and one wildcard DNS record
-serve several projects (officer-votes, pomodorogue, generals-royale); this
-directory is the shared copy of the tooling, configs for all of them included.
-See `PREVIEWS_PLAN.md` at the repo root for rollout status. Instances update automatically on push and are destroyed
-when the PR closes. This doc is written for coding agents and humans
-maintaining or porting the system.
+serve several projects (officer-votes, pomodorogue, generals-royale), and this
+repo holds the tooling and the configs for all of them. Instances update
+automatically on push and are destroyed when the PR closes. This doc is written
+for coding agents and humans maintaining or porting the system.
+
+It is built for one home server and the few projects on it, not as a general
+product. Anyone is welcome to copy it (see `LICENSE`): the host-specific parts are
+the `config.*.json` files and `User=` in `pr-preview@.service`.
 
 ## How it works
 
@@ -120,12 +123,19 @@ docker ps --filter label=pr-preview.project=officer-votes
 cat /etc/caddy/preview/*.caddy                     # generated site blocks
 ```
 
-Test changes with `python3 -m unittest discover -s scripts/preview` (CI runs it too).
+Test changes with `python3 -m unittest` (CI runs it too).
 
-To update the reconciler after changing `reconcile.py`: re-run
-`sudo bash setup-root.sh` (it re-copies the script; everything else is
-idempotent). To force a rebuild of one PR: `docker rm -f pp-officer-votes-pr<n>`
-and wait for (or start) the next reconcile. To wipe a preview's election data:
+The timers run the installed copy in `/opt/pr-preview/`, so merging here changes
+nothing until it is installed. To install a new `reconcile.py`, on the host:
+
+```sh
+cd ~/source/pr-preview && git pull && sudo bash setup-root.sh
+```
+
+That re-copies the script; everything else is idempotent.
+
+To force a rebuild of one PR: `docker rm -f pp-officer-votes-pr<n>` and wait
+for (or start) the next reconcile. To wipe a preview's election data:
 remove its container, then `docker volume rm ppdata-officer-votes-pr<n>`.
 
 ## Troubleshooting
@@ -157,3 +167,7 @@ The reconciler assumes the project has a single `Dockerfile` at the repo root
 that builds and runs the whole app. Projects needing sidecars (a database,
 etc.) would need `compose`-based deploys — not implemented; previews here use
 SQLite in a per-PR volume.
+
+## License
+
+[0BSD](LICENSE): use it for anything, no attribution needed.

@@ -1,4 +1,4 @@
-"""Tests for the preview reconciler. Run: python3 -m unittest discover -s scripts/preview"""
+"""Tests for the preview reconciler. Run: python3 -m unittest"""
 
 import json
 import re
