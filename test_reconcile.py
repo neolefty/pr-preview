@@ -126,7 +126,8 @@ class HealthTest(ReconcilerTestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         return server.server_port
 
-    def wait(self, port: int, containers=(("running", 0),), **extra) -> str | None:
+    def wait(self, port: int, containers=(("running", 0),), settle: float = 0.02,
+             **extra) -> str | None:
         cfg = self.config("0123abcd", port_base=port - 7, **{"health_timeout": 0.1, **extra})
         self.inspected = 0
 
@@ -135,7 +136,7 @@ class HealthTest(ReconcilerTestCase):
             return containers[min(self.inspected, len(containers)) - 1]
 
         with (mock.patch.object(reconcile, "inspect_container", side_effect=inspect),
-              mock.patch.object(reconcile, "SETTLE", 0.02),
+              mock.patch.object(reconcile, "SETTLE", settle),
               mock.patch.object(reconcile, "PROBE_TIMEOUT", 0.05),
               mock.patch.object(reconcile.time, "sleep",
                                 side_effect=lambda s: threading.Event().wait(s / 50))):
@@ -173,6 +174,11 @@ class HealthTest(ReconcilerTestCase):
 
     def test_answering_between_crashes_is_not_healthy(self):
         problem = self.wait(self.serve(200), [("running", n) for n in range(9)])
+        self.assertEqual(problem, "the app keeps crashing")
+
+    def test_crashing_soon_after_answering_is_not_healthy(self):
+        problem = self.wait(self.serve(200), [("running", n) for n in (0, 0, 0, 1, 2, 3)],
+                            settle=60)
         self.assertEqual(problem, "the app keeps crashing")
 
     def test_earlier_restarts_do_not_count(self):

@@ -202,8 +202,9 @@ That re-copies the script; everything else is idempotent.
 To force a rebuild of one PR: `docker rm -f pp-officer-votes-pr<n>` and wait
 for (or start) the next reconcile. If that SHA is marked failed, also delete the
 project's `state.json` in the state dir while no reconcile is running; the project's
-failed PRs are then rebuilt and its running previews checked again. To wipe a preview's election data:
-remove its container, then `docker volume rm ppdata-officer-votes-pr<n>`.
+failed PRs are then rebuilt and its running previews checked again. To wipe a
+preview's election data: remove its container, then
+`docker volume rm ppdata-officer-votes-pr<n>`.
 
 ## Troubleshooting
 
