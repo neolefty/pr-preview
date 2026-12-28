@@ -109,6 +109,8 @@ class Config:
         if not re.fullmatch(r"/[!-~]*", self.health_path):
             raise ValueError(f"{path}: health_path must start with / and have no spaces")
         self.health_timeout: float = raw.get("health_timeout", 60)  # seconds
+        if type(self.health_timeout) not in (int, float) or self.health_timeout <= 0:
+            raise ValueError(f"{path}: health_timeout must be a positive number")
         self.caddy_reload: list[str] = raw.get(
             "caddy_reload", ["sudo", "-n", "systemctl", "reload", "caddy"]
         )
@@ -208,8 +210,8 @@ def running_previews(cfg: Config) -> dict[int, dict]:
 GIT = ["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
 
 
-def build_image(cfg: Config, pr: int, sha: str) -> str | None:
-    """Fetch the PR head and build an image from it. Returns image tag or None."""
+def build_image(cfg: Config, pr: int, sha: str) -> tuple[str, str] | None:
+    """Fetch the PR head and build it. Returns (image tag, SHA it was built from) or None."""
     repo_dir = cfg.state_dir / "repo.git"
     if not repo_dir.exists():
         clone = ["clone", "--bare", f"https://github.com/{cfg.repo}.git", str(repo_dir)]
@@ -235,7 +237,7 @@ def build_image(cfg: Config, pr: int, sha: str) -> str | None:
     if build.returncode != 0:
         log(f"PR #{pr}: docker build failed\n{build.stderr.strip()[-3000:]}")
         return None
-    return tag
+    return tag, sha
 
 
 def start_container(cfg: Config, pr: int, sha: str, tag: str) -> bool:
@@ -254,20 +256,25 @@ def start_container(cfg: Config, pr: int, sha: str, tag: str) -> bool:
         cmd += ["-v", f"{cfg.volume(pr)}:{cfg.data_mount}"]
     for k, v in cfg.env.items():
         cmd += ["-e", f"{k}={v}"]
+    cmd += ["-e", f"PREVIEW_COMMIT={sha}"]  # so an app can say which commit it is
     cmd.append(tag)
     return try_run(cmd) is not None
 
 
 PROBE_TIMEOUT = 10  # seconds for one request
 SETTLE = 3          # seconds an app must keep answering without a restart
-MAX_RESTARTS = 3
+MAX_RESTARTS = 3    # during one check
+MAX_RESTARTS_BETWEEN_RUNS = 2  # Docker spaces out restarts by up to a minute
+CRASHING = "the app keeps crashing"
+GONE = "the container is gone"
 
 
 def probe(cfg: Config, pr: int) -> str | None:
     """Request the health path once. Returns None if it answers properly, else why not."""
     conn = http.client.HTTPConnection("127.0.0.1", cfg.port(pr), timeout=PROBE_TIMEOUT)
     try:
-        conn.request("GET", cfg.health_path)
+        # The name Caddy passes on, for apps that only accept known hosts.
+        conn.request("GET", cfg.health_path, headers={"Host": cfg.host(pr)})
         status = conn.getresponse().status
         return None if 200 <= status < 400 else f"HTTP {status}"
     except TimeoutError:
@@ -300,6 +307,8 @@ def wait_until_healthy(cfg: Config, pr: int) -> str | None:
     while True:
         problem = probe(cfg, pr)
         state, restarts = inspect_container(cfg, pr)
+        if state == "missing":
+            return GONE
         now = time.monotonic()
         if problem or state != "running":
             good_since = None
@@ -308,11 +317,11 @@ def wait_until_healthy(cfg: Config, pr: int) -> str | None:
         elif now - good_since >= SETTLE:
             return None
         if restarts - first_restarts >= MAX_RESTARTS:
-            return "the app keeps crashing"
+            return CRASHING
         # An app that has just begun to answer may finish settling.
         if now >= deadline and good_since is None:
             if state == "restarting" or restarts > first_restarts:
-                return "the app keeps crashing"
+                return CRASHING
             if state != "running":
                 return f"the container is {state}"
             return (f"the app did not answer properly at `{cfg.health_path}` "
@@ -420,7 +429,9 @@ def project_status(cfg: Config, prs: dict[int, dict], failed: dict[str, str]) ->
         running = bool(container) and container["state"] == "running"
         if failed.get(str(pr)) == info["sha"]:
             status = "deploy failed"
-            if container and container["sha"] == info["sha"]:
+            # "created" means docker run failed, so the app never ran.
+            if (container and container["sha"] == info["sha"]
+                    and container["state"] != "created"):
                 status = "app failed to start"
                 running = False  # even if stopping it didn't work
         elif running:
@@ -589,6 +600,8 @@ def reconcile(cfg: Config) -> None:
     # file predates health checks) is checked again, never assumed to work.
     failed: dict[str, str] = state.setdefault("failed", {})
     healthy: dict[str, str] = state.setdefault("healthy", {})
+    # Each preview's restart count when last seen, to notice apps that answer between crashes.
+    restarts: dict[str, int] = state.setdefault("restarts", {})
 
     def save_state() -> None:
         write_atomic(state_file, json.dumps(state, indent=2))
@@ -610,6 +623,7 @@ def reconcile(cfg: Config) -> None:
         remove_preview(cfg, pr)
         failed.pop(str(pr), None)
         healthy.pop(str(pr), None)
+        restarts.pop(str(pr), None)
         caddy_changed = True
 
     to_check: list[int] = []
@@ -619,6 +633,14 @@ def reconcile(cfg: Config) -> None:
             continue  # this exact sha already failed; wait for a new push
         current = actual.get(pr)
         if current and current["sha"] == sha:
+            seen, count = inspect_container(cfg, pr)
+            if seen == "missing":
+                continue  # just removed, or Docker is unwell; the next run will tell
+            if count - restarts.get(str(pr), count) >= MAX_RESTARTS_BETWEEN_RUNS:
+                stop_container(cfg, pr)
+                record_failure(pr, sha, f"is down: {CRASHING}", f"docker logs {cfg.container(pr)}")
+                continue
+            restarts[str(pr)] = count
             if current["state"] == "running" and healthy.get(str(pr)) == sha:
                 caddy_changed |= write_caddy_block(cfg, pr)  # heal a missing/stale block
                 continue
@@ -628,13 +650,16 @@ def reconcile(cfg: Config) -> None:
                 continue
 
         log(f"PR #{pr} ({info['branch']}): deploying {sha[:7]}")
-        tag = build_image(cfg, pr, sha)
-        if not tag:
+        built = build_image(cfg, pr, sha)
+        if not built:
             record_failure(pr, sha, "build failed", f"journalctl -u pr-preview@{cfg.project}")
             continue
+        tag, sha = built
+        info["sha"] = sha  # newer than the PR list if a push came in since
         # Forget earlier results first, in case this run dies before the check.
         failed.pop(str(pr), None)
         healthy.pop(str(pr), None)
+        restarts.pop(str(pr), None)
         save_state()
         if not start_container(cfg, pr, sha, tag):
             record_failure(pr, sha, "container failed to start (e.g. host port "
@@ -657,6 +682,9 @@ def reconcile(cfg: Config) -> None:
             pr = checks[check]
             sha = desired[pr]["sha"]
             problem = check.result()
+            if problem == GONE:  # removed by someone; not the app's fault
+                log(f"PR #{pr}: {GONE}; will deploy again on the next run")
+                continue
             if problem:
                 stop_container(cfg, pr)
                 record_failure(pr, sha, f"is down: {problem}", f"docker logs {cfg.container(pr)}")
@@ -669,6 +697,7 @@ def reconcile(cfg: Config) -> None:
                 f"pushes; removed when the PR closes.",
             )
             healthy[str(pr)] = sha
+            restarts.setdefault(str(pr), inspect_container(cfg, pr)[1])
             save_state()
             log(f"PR #{pr}: live at {cfg.host(pr)}")
 

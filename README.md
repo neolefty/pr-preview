@@ -56,12 +56,16 @@ Two optional settings in a project's config:
 All of a run's new containers are checked at the same time, after its builds, so slow
 apps delay the run by one timeout at most, not one each.
 
+Each container gets its commit's full SHA in `PREVIEW_COMMIT`, so an app can report
+which build is running.
+
 PR comments never quote the app's logs, because repos can be public and logs can hold
 secrets. The comment gives the command to read them on the host:
 `docker logs pp-<project>-pr<n>`.
 
-A preview that passed isn't checked again unless Docker reports it restarting or
-stopped. One that hasn't passed, because the run was cut short or it was started by a
+A preview that passed isn't requested again unless Docker reports it restarting, but
+one that restarts twice or more between runs is marked as crashing. A stopped one is
+deployed again. One that hasn't passed, because the run was cut short or it was started by a
 version without health checks, is checked on the next run without a rebuild.
 
 ## Naming & port conventions
@@ -162,7 +166,7 @@ site blocks, imported by one line appended to `/etc/caddy/Caddyfile`), a
 sudoers rule allowing only `systemctl reload caddy`, `/var/lib/pr-preview/` (index
 page), and the state dir
 `~/.local/state/pr-preview/<project>/` (bare clone, lock, and `state.json`: which
-SHAs failed and which passed the health check).
+SHAs failed or passed the health check, and restart counts).
 
 ## Host requirements
 
@@ -210,7 +214,8 @@ preview's election data: remove its container, then
 
 - **"Preview is down" on the PR**: the app crashed or didn't answer. Run
   `docker logs pp-<project>-pr<n>` on the host. If it works but answers `/` with an
-  error or needs longer to start, set `health_path` or `health_timeout`.
+  error or needs longer to start, set `health_path` or `health_timeout`,
+  then follow the steps for a failed SHA under [Operations](#operations).
 - **No preview appears**: `journalctl -u pr-preview@officer-votes` — most
   likely a docker build failure (logged, and noted on the PR) or `gh` auth.
 - **Caddy reload fails**: the generated blocks are validated implicitly by
