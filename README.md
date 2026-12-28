@@ -160,6 +160,12 @@ still shown. Two optional settings change this:
   keyed links. `setup-root.sh` prints the page's link, with the key if it is locked.
 - `"private": true` or `false` in a project's config overrides what GitHub says.
 
+A repo with no app to preview can still have its PRs listed: set `"preview": false`, as
+this repo does. Its config then needs only `project`, `repo`, `caddy_dir` and
+`state_dir` (see `config.pr-preview.json`), and `sudo bash setup-root.sh <project>`
+starts its timer. Nothing is built and no PR comments are written. Fork PRs are
+listed too, since none of their code runs.
+
 Changes take effect on the next reconcile. Without `index.json` there is no index
 page. After retiring a project, delete its status file to drop it from the page.
 
@@ -242,6 +248,8 @@ preview's election data: remove its container, then
   old comments until the next deploy rewrites them).
 
 ## Porting to another project
+
+To only list a repo's PRs, see [Index page](#index-page). For previews:
 
 1. Add a root `Dockerfile` (and `.dockerignore`) to the project that builds
    and serves the whole app on one port, answering `/` with a 2xx or 3xx status

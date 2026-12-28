@@ -61,6 +61,36 @@ class Config:
         self.index_config: Path = Path(path).with_name("index.json")
         self.project: str = raw["project"]          # e.g. "officer-votes"
         self.repo: str = raw["repo"]                # e.g. "neolefty/officer-votes"
+        # False: only list the repo's open PRs on the index page; deploy nothing.
+        self.preview: bool = raw.get("preview", True)
+        if self.preview:
+            self._load_preview_settings(path, raw)
+        self.caddy_dir: Path = Path(raw["caddy_dir"])    # e.g. /etc/caddy/preview
+        self.state_dir: Path = Path(raw["state_dir"]).expanduser()
+        # Private projects' preview keys stay off an unlocked index page.
+        self.private: bool | None = raw.get("private")  # None: ask GitHub
+        self.env: dict = raw.get("env", {})         # extra container env vars
+        # Passed to docker build. They stay in the image history, so nothing secret.
+        self.build_args: dict = raw.get("build_args", {})
+        for name, value in self.build_args.items():
+            if re.fullmatch(r"__\w+__", value):
+                # Stop here: a failed build would mark the commit bad and not be retried.
+                raise ValueError(f"{path}: fill in build_args.{name} (still {value})")
+        self.data_mount: str | None = raw.get("data_mount")  # e.g. /app/data
+        self.memory: str = raw.get("memory", "1g")
+        self.cpus: str = raw.get("cpus", "1")
+        # A preview counts as deployed once this path answers with a 2xx or 3xx status.
+        self.health_path: str = raw.get("health_path", "/")
+        if not re.fullmatch(r"/[!-~]*", self.health_path):
+            raise ValueError(f"{path}: health_path must start with / and have no spaces")
+        self.health_timeout: float = raw.get("health_timeout", 60)  # seconds
+        if type(self.health_timeout) not in (int, float) or self.health_timeout <= 0:
+            raise ValueError(f"{path}: health_timeout must be a positive number")
+        self.caddy_reload: list[str] = raw.get(
+            "caddy_reload", ["sudo", "-n", "systemctl", "reload", "caddy"]
+        )
+
+    def _load_preview_settings(self, path: str, raw: dict) -> None:
         # Hostname per PR; {project} and {pr} are substituted. Keep it to one
         # label left of a shared wildcard so a single DNS record covers every
         # project, e.g. "{project}-pr-{pr}.preview.beechersoftware.com".
@@ -90,30 +120,6 @@ class Config:
         self.preview_key: str = check_key(path, "preview_key", raw["preview_key"])
         # Unlocked, anyone can open the previews. The key is kept for locking them again.
         self.locked: bool = raw.get("locked", True)
-        self.caddy_dir: Path = Path(raw["caddy_dir"])    # e.g. /etc/caddy/preview
-        self.state_dir: Path = Path(raw["state_dir"]).expanduser()
-        # Private projects' preview keys stay off an unlocked index page.
-        self.private: bool | None = raw.get("private")  # None: ask GitHub
-        self.env: dict = raw.get("env", {})         # extra container env vars
-        # Passed to docker build. They stay in the image history, so nothing secret.
-        self.build_args: dict = raw.get("build_args", {})
-        for name, value in self.build_args.items():
-            if re.fullmatch(r"__\w+__", value):
-                # Stop here: a failed build would mark the commit bad and not be retried.
-                raise ValueError(f"{path}: fill in build_args.{name} (still {value})")
-        self.data_mount: str | None = raw.get("data_mount")  # e.g. /app/data
-        self.memory: str = raw.get("memory", "1g")
-        self.cpus: str = raw.get("cpus", "1")
-        # A preview counts as deployed once this path answers with a 2xx or 3xx status.
-        self.health_path: str = raw.get("health_path", "/")
-        if not re.fullmatch(r"/[!-~]*", self.health_path):
-            raise ValueError(f"{path}: health_path must start with / and have no spaces")
-        self.health_timeout: float = raw.get("health_timeout", 60)  # seconds
-        if type(self.health_timeout) not in (int, float) or self.health_timeout <= 0:
-            raise ValueError(f"{path}: health_timeout must be a positive number")
-        self.caddy_reload: list[str] = raw.get(
-            "caddy_reload", ["sudo", "-n", "systemctl", "reload", "caddy"]
-        )
 
     def container(self, pr: int) -> str:
         return f"pp-{self.project}-pr{pr}"
@@ -144,14 +150,17 @@ class Config:
 
 
 def open_prs(cfg: Config) -> dict[int, dict]:
-    """Open non-fork PRs as {number: {"sha": ..., "branch": ..., "title": ...}}."""
+    """Open PRs as {number: {"sha": ..., "branch": ..., "title": ...}}.
+
+    Fork PRs are left out if the project has previews, so they never get deployed.
+    """
     out = run([
         "gh", "pr", "list", "--repo", cfg.repo, "--state", "open", "--limit", "100",
         "--json", "number,title,headRefOid,headRefName,isCrossRepository",
     ]).stdout
     prs = {}
     for pr in json.loads(out):
-        if pr["isCrossRepository"]:
+        if pr["isCrossRepository"] and cfg.preview:
             log(f"PR #{pr['number']}: skipping fork PR (never auto-deployed)")
             continue
         prs[pr["number"]] = {
@@ -429,12 +438,14 @@ def write_atomic(path: Path, content: str) -> None:
 
 def project_status(cfg: Config, prs: dict[int, dict], failed: dict[str, str]) -> dict:
     """What the index page needs to know about one project."""
-    containers = running_previews(cfg)
+    containers = running_previews(cfg) if cfg.preview else {}
     previews = []
     for pr, info in sorted(prs.items(), reverse=True):
         container = containers.get(pr)
         running = bool(container) and container["state"] == "running"
-        if failed.get(str(pr)) == info["sha"]:
+        if not cfg.preview:
+            status = None
+        elif failed.get(str(pr)) == info["sha"]:
             status = "deploy failed"
             # "created" means docker run failed, so the app never ran.
             if (container and container["sha"] == info["sha"]
@@ -530,9 +541,10 @@ def render_index(statuses: list[dict], locked: bool) -> str:
         for p in st["previews"]:
             # Without its key, a locked preview's link only leads to a locked page.
             openable = p["url"] and (show_key or "?" not in p["url"])
-            details = [f'<span class="{"good" if p["status"] == "running" else "bad"}">'
-                       f'{esc(p["status"])}</span>',
-                       esc(p["branch"]), f'<code>{esc(p["sha"][:7])}</code>']
+            details = [esc(p["branch"]), f'<code>{esc(p["sha"][:7])}</code>']
+            if p["status"]:  # None: the project has no previews
+                details.insert(0, f'<span class="{"good" if p["status"] == "running" else "bad"}">'
+                                  f'{esc(p["status"])}</span>')
             if p["url"]:
                 if p["live_sha"] != p["sha"]:
                     details.append(f'still serving <code>{esc(p["live_sha"][:7])}</code>')
@@ -621,12 +633,13 @@ def reconcile(cfg: Config) -> None:
         failed[str(pr)] = sha
         save_state()
 
-    desired = open_prs(cfg)
+    prs = open_prs(cfg)
+    desired = prs if cfg.preview else {}  # turning previews off tears down any still up
     actual = running_previews(cfg)
     caddy_changed = False
 
     for pr in sorted(set(actual) - set(desired)):
-        log(f"PR #{pr}: closed; tearing down")
+        log(f"PR #{pr}: {'closed' if cfg.preview else 'previews are off'}; tearing down")
         remove_preview(cfg, pr)
         failed.pop(str(pr), None)
         healthy.pop(str(pr), None)
@@ -717,7 +730,7 @@ def reconcile(cfg: Config) -> None:
     save_state()
 
     try:
-        publish_index(cfg, desired, failed)
+        publish_index(cfg, prs, failed)
     except Exception as e:  # the page is a convenience; never fail a deploy over it
         log(f"WARNING: index page not updated: {e!r}")
 

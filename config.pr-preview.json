@@ -1,0 +1,8 @@
+{
+  "//": "Template for /etc/pr-preview/pr-preview.json. There is no app to preview, so this only lists the repo's PRs on the index page. Nothing here is secret.",
+  "project": "pr-preview",
+  "repo": "neolefty/pr-preview",
+  "preview": false,
+  "caddy_dir": "/etc/caddy/preview",
+  "state_dir": "~/.local/state/pr-preview/pr-preview"
+}

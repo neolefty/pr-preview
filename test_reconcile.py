@@ -459,6 +459,49 @@ class IndexTest(ReconcilerTestCase):
         self.assertIn("0123abcd", self.publish(up, visibility="PRIVATE", locked=True))
         self.reload.assert_called_once()  # the failed reload is retried
 
+    def list_only(self) -> Config:
+        path = self.dir / "tool.json"
+        path.write_text(json.dumps({
+            "project": "tool", "repo": "example/tool", "preview": False,
+            "caddy_dir": str(self.dir), "state_dir": str(self.dir)}))
+        (self.dir / "index.json").write_text(json.dumps({
+            "host": "index.preview.example.test", "index_key": "indexkey",
+            "dir": str(self.dir)}))
+        return Config(str(path))
+
+    def reconcile_list_only(self, containers: dict) -> tuple[str, mock.Mock]:
+        prs = [{"number": n, "title": f"PR {n}", "headRefOid": self.SHA, "headRefName": "b",
+                "isCrossRepository": n == 8} for n in (7, 8)]
+        with (mock.patch.object(reconcile, "run", return_value=mock.Mock(stdout=json.dumps(prs))),
+              mock.patch.object(reconcile, "running_previews", return_value=containers),
+              mock.patch.object(reconcile, "try_run", return_value=mock.Mock(stdout="PUBLIC\n")),
+              mock.patch.object(reconcile.subprocess, "run"),
+              mock.patch.object(reconcile, "build_image") as build,
+              mock.patch.object(reconcile, "upsert_comment") as comment,
+              mock.patch.object(reconcile, "remove_preview") as remove):
+            reconcile.reconcile(self.list_only())
+        build.assert_not_called()
+        comment.assert_not_called()
+        return (self.dir / "www" / "index.html").read_text(), remove
+
+    def test_project_without_previews_only_lists_prs(self):
+        page, remove = self.reconcile_list_only({})
+        remove.assert_not_called()
+        for pr in (7, 8):  # 8 is from a fork
+            self.assertIn(f"https://github.com/example/tool/pull/{pr}", page)
+        for text in ("not deployed", "Open preview", "link is in the PR comment"):
+            self.assertNotIn(text, page)
+
+    def test_turning_previews_off_tears_them_down(self):
+        _, remove = self.reconcile_list_only(self.container(self.SHA))
+        self.assertEqual(remove.call_args.args[1], 7)
+
+    def test_fork_prs_are_skipped_when_there_are_previews(self):
+        prs = [{"number": 8, "title": "t", "headRefOid": self.SHA, "headRefName": "b",
+                "isCrossRepository": True}]
+        with mock.patch.object(reconcile, "run", return_value=mock.Mock(stdout=json.dumps(prs))):
+            self.assertEqual(reconcile.open_prs(self.config("0123abcd")), {})
+
     def test_no_index_config_means_no_page(self):
         self.assertEqual(self.publish({}, index=False), "")
         self.assertFalse((self.dir / "00-index.caddy").exists())
