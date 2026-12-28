@@ -2,7 +2,8 @@
 
 Every open (non-fork) PR on a participating repo gets a live test instance at
 `https://<project>-pr-<number>.preview.beechersoftware.com/?pp=<key>`, linked
-from a sticky comment on the PR. One reconciler and one wildcard DNS record
+from a sticky comment on the PR. Projects can turn the key off (see
+[Access gate](#access-gate)). One reconciler and one wildcard DNS record
 serve several projects (officer-votes, pomodorogue, generals-royale,
 midwest-map), and this repo holds the tooling and the configs for all of them. Instances update
 automatically on push and are destroyed when the PR closes. This doc is written
@@ -69,6 +70,14 @@ instances with fake data. The key lives in `/etc/pr-preview/<project>.json`
 on the host, not in the repo. It may contain only letters, digits, `-` and `_`,
 because it goes unescaped into URLs, the cookie and the Caddy config.
 
+A project that doesn't need the gate can set `"locked": false` in its config, as
+midwest-map does. Its previews then open for anyone, at links without a key, with
+a `noindex` header to keep them out of search results. The default is `true`. The
+next reconcile applies a change to running previews, but each PR comment keeps its
+old link until the next deploy. After unlocking, old keyed links still work; after
+locking, the old link gets a 401, so push or force a rebuild to get a keyed one.
+`preview_key` stays in the config either way.
+
 The cookie is readable by page scripts (not `HttpOnly`) so an app can put the
 key on links it hands out. officer-votes does this for its invite link: the
 "Copy" button in the lobby copies `/e/<code>?pp=<key>`, which opens on a device
@@ -94,10 +103,11 @@ renders `/var/lib/pr-preview/www/index.html` from all of those files, and Caddy
 serves it. "Checked" turns red after 15 minutes without a finished run, which
 means a stuck timer, a failing run or a very long build.
 
-Anyone can open the page, and public repos' links include their preview key, so
-they open in one click. Private repos (the reconciler asks GitHub) are listed
-without the key: a device needs the keyed link from the PR comment once. Their PR
-titles and branch names are still shown. Two optional settings change this:
+Anyone can open the page, and public repos' links include their preview key (if
+the project is locked), so they open in one click. Private repos (the reconciler
+asks GitHub) are listed without the key: unless the project is unlocked, a device
+needs the keyed link from the PR comment once. Their PR titles and branch names
+are still shown. Two optional settings change this:
 
 - `"locked": true` in `/etc/pr-preview/index.json` puts the page behind the same
   cookie gate as the previews, with its own `index_key`, and shows every project's
@@ -184,7 +194,8 @@ remove its container, then `docker volume rm ppdata-officer-votes-pr<n>`.
 2. Add `config.<project>.json` here: repo slug, the shared `host_template`
    (must contain `{project}` and `{pr}`), a
    fresh `port_base` at least 1000 away from other projects on the same host,
-   the container's internal port, env/data mount if it keeps data. Values needed
+   the container's internal port, env/data mount if it keeps data, and
+   `"locked": false` if anyone may open its previews. Values needed
    while the image builds go in `build_args`; they stay in the image history, so
    never put a secret there. For one that shouldn't be in this public repo, use a
    `__NAME__` placeholder: the reconciler won't run until it is filled in on the host.

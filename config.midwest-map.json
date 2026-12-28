@@ -5,6 +5,7 @@
   "host_template": "{project}-pr-{pr}.preview.beechersoftware.com",
   "port_base": 17000,
   "internal_port": 8080,
+  "locked": false,
   "preview_key": "__PREVIEW_KEY__",
   "caddy_dir": "/etc/caddy/preview",
   "state_dir": "~/.local/state/pr-preview/midwest-map",

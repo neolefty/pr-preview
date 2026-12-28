@@ -85,6 +85,8 @@ class Config:
         self.port_base: int = raw["port_base"]      # e.g. 4000 -> PR 123 gets 4123
         self.internal_port: int = raw["internal_port"]  # container port, e.g. 8080
         self.preview_key: str = check_key(path, "preview_key", raw["preview_key"])
+        # Unlocked, anyone can open the previews. The key is kept for locking them again.
+        self.locked: bool = raw.get("locked", True)
         self.caddy_dir: Path = Path(raw["caddy_dir"])    # e.g. /etc/caddy/preview
         self.state_dir: Path = Path(raw["state_dir"]).expanduser()
         # Private projects' preview keys stay off an unlocked index page.
@@ -125,7 +127,7 @@ class Config:
         return self.caddy_dir / f"{self.project}-pr{pr}.caddy"
 
     def url(self, pr: int) -> str:
-        return f"https://{self.host(pr)}/?pp={self.preview_key}"
+        return f"https://{self.host(pr)}/" + (f"?pp={self.preview_key}" if self.locked else "")
 
 
 # ---------------------------------------------------------------- github
@@ -275,17 +277,30 @@ CADDY_TMPL = """\
 }}
 """
 
+OPEN_TMPL = """\
+# managed by pr-preview reconciler -- do not edit (regenerated each deploy)
+{host} {{
+{body}
+}}
+"""
+
 
 def write_caddy_block(cfg: Config, pr: int) -> bool:
     """Write the per-PR Caddy site block. Returns True if the file changed."""
-    # The gate cookie is deliberately not HttpOnly: the app reads it so links it
-    # hands out (e.g. an invite link) can carry ?pp=<key> and open on other devices.
-    content = CADDY_TMPL.format(
-        host=cfg.host(pr), key=cfg.preview_key, cookie_attrs="",
-        body=f"\t\treverse_proxy localhost:{cfg.port(pr)}",
-        hint="PR preview gate: open the preview link from the pull request comment "
-             "(it carries ?pp=<key>).",
-    )
+    proxy = f"reverse_proxy localhost:{cfg.port(pr)}"
+    if cfg.locked:
+        # The gate cookie is deliberately not HttpOnly: the app reads it so links it
+        # hands out (e.g. an invite link) can carry ?pp=<key> and open on other devices.
+        content = CADDY_TMPL.format(
+            host=cfg.host(pr), key=cfg.preview_key, cookie_attrs="",
+            body=f"\t\t{proxy}",
+            hint="PR preview gate: open the preview link from the pull request comment "
+                 "(it carries ?pp=<key>).",
+        )
+    else:
+        # Without the gate, crawlers can get in; keep previews out of search results.
+        content = OPEN_TMPL.format(
+            host=cfg.host(pr), body=f"\theader X-Robots-Tag noindex\n\t{proxy}")
     return write_if_changed(cfg.caddy_file(pr), content)
 
 
@@ -425,7 +440,7 @@ def render_index(statuses: list[dict], locked: bool) -> str:
                 if p["live_sha"] != p["sha"]:
                     details.append(f'still serving <code>{esc(p["live_sha"][:7])}</code>')
                 details.append(f'deployed {time_tag(p["deployed"])}')
-                if not show_key:
+                if url != p["url"]:  # the key was left out
                     details.append("first visit needs the link in the PR comment")
             link = (f'<a class="open" rel="noreferrer" href="{esc(url)}" '
                     f'aria-label="Open preview of PR {p["pr"]}">Open preview</a>'
@@ -467,14 +482,6 @@ def publish_index(cfg: Config, prs: dict[int, dict], failed: dict[str, str]) -> 
             update_index_site(cfg, index)
 
 
-INDEX_OPEN_TMPL = """\
-# managed by pr-preview reconciler -- do not edit (regenerated each deploy)
-{host} {{
-{body}
-}}
-"""
-
-
 def update_index_site(cfg: Config, index: IndexConfig) -> None:
     """Write the index page's Caddy block and reload if it changed; raise if that fails."""
     body = f"\t\theader Cache-Control no-cache\n\t\troot * {index.dir / 'www'}\n\t\tfile_server"
@@ -484,7 +491,7 @@ def update_index_site(cfg: Config, index: IndexConfig) -> None:
             hint="PR preview index: open the link that carries ?pp=<key>.",
         )
     else:
-        block = INDEX_OPEN_TMPL.format(host=index.host, body=body.replace("\t\t", "\t"))
+        block = OPEN_TMPL.format(host=index.host, body=body.replace("\t\t", "\t"))
     path = cfg.caddy_dir / "00-index.caddy"
     if write_if_changed(path, block):
         if try_run(cfg.caddy_reload) is None:

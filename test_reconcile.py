@@ -59,6 +59,22 @@ class GateTest(ReconcilerTestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 self.config(key)
 
+    def test_unlocked_previews_have_no_gate_or_key(self):
+        cfg = self.config("0123abcd", locked=False)
+        write_caddy_block(cfg, 7)
+        block = cfg.caddy_file(7).read_text()
+        self.assertIn("demo-pr-7.preview.example.test {", block)
+        self.assertIn("reverse_proxy localhost:15007", block)
+        self.assertNotIn("401", block)
+        self.assertNotIn("0123abcd", block)
+        self.assertEqual(cfg.url(7), "https://demo-pr-7.preview.example.test/")
+
+    def test_changing_the_lock_rewrites_the_site_block(self):
+        self.assertTrue(write_caddy_block(self.config("0123abcd"), 7))
+        self.assertFalse(write_caddy_block(self.config("0123abcd", locked=True), 7))
+        self.assertTrue(write_caddy_block(self.config("0123abcd", locked=False), 7))
+        self.assertTrue(write_caddy_block(self.config("0123abcd"), 7))
+
     def test_build_args_reach_docker_build(self):
         cfg = self.config("0123abcd", build_args={"TOKEN": "pk.x", "BOUNDS": '{"a": 1}'})
         (self.dir / "repo.git").mkdir()
@@ -177,6 +193,14 @@ class IndexTest(ReconcilerTestCase):
                 page = self.publish(up, project=project, visibility=visibility)
                 self.assertEqual("?pp=0123abcd" in page, shown)
                 self.assertIn('href="https://demo-pr-7.preview.example.test/', page)
+
+    def test_unlocked_previews_need_no_first_visit_link(self):
+        up = self.container(self.SHA)
+        hint = "first visit needs"
+        self.assertIn(hint, self.publish(up, visibility="PRIVATE"))
+        page = self.publish(up, visibility="PRIVATE", project={"locked": False})
+        self.assertNotIn(hint, page)
+        self.assertIn('href="https://demo-pr-7.preview.example.test/"', page)
 
     def test_unlocking_hides_keys_in_status_files_from_older_versions(self):
         self.publish(self.container(self.SHA))
