@@ -17,7 +17,7 @@ class GateTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
 
-    def config(self, key: str) -> Config:
+    def config(self, key: str, **extra) -> Config:
         path = self.dir / "demo.json"
         path.write_text(json.dumps({
             "project": "demo",
@@ -28,6 +28,7 @@ class GateTest(unittest.TestCase):
             "preview_key": key,
             "caddy_dir": str(self.dir),
             "state_dir": str(self.dir),
+            **extra,
         }))
         return Config(str(path))
 
@@ -55,6 +56,24 @@ class GateTest(unittest.TestCase):
         for key in ("", "a b", "a&b", "a.b", "a;b", "a`b", "a{b}", "abc\n", "__é__"):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 self.config(key)
+
+    def test_build_args_reach_docker_build(self):
+        cfg = self.config("0123abcd", build_args={"TOKEN": "pk.x", "BOUNDS": '{"a": 1}'})
+        (self.dir / "repo.git").mkdir()
+        done = mock.Mock(returncode=0, stdout="a" * 40)
+        with (mock.patch.object(reconcile, "try_run", return_value=done),
+              mock.patch.object(reconcile, "run", return_value=done),
+              mock.patch.object(reconcile.subprocess, "Popen"),
+              mock.patch.object(reconcile.subprocess, "run", return_value=done) as build):
+            reconcile.build_image(cfg, 7, "a" * 40)
+        cmd = build.call_args.args[0]
+        self.assertEqual([cmd[i + 1] for i, a in enumerate(cmd) if a == "--build-arg"],
+                         ["TOKEN=pk.x", 'BOUNDS={"a": 1}'])
+        self.assertEqual(cmd[-1], "-")
+
+    def test_rejects_unfilled_build_args(self):
+        with self.assertRaisesRegex(ValueError, "build_args.TOKEN"):
+            self.config("0123abcd", build_args={"TOKEN": "__TOKEN__"})
 
     def test_failed_clone_is_retried_on_the_next_run(self):
         cfg = self.config("0123abcd")
