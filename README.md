@@ -87,18 +87,25 @@ for previews (ideally on the Public Suffix List).
 
 ## Index page
 
-`https://index.preview.beechersoftware.com/?pp=<index key>` lists every project's
+`https://index.preview.beechersoftware.com/` lists every project's
 open PRs with their status and links to the PR and the preview. It is a static
 file: each project's run writes `/var/lib/pr-preview/status/<project>.json`, then
 renders `/var/lib/pr-preview/www/index.html` from all of those files, and Caddy
 serves it. "Checked" turns red after 15 minutes without a finished run, which
 means a stuck timer, a failing run or a very long build.
 
-The page links to every preview with its key, private repos included, so it has
-the same cookie gate with a key of its own, in `/etc/pr-preview/index.json`.
-`setup-root.sh` creates that file and prints the keyed link each time it runs.
-Without that file there is no index page. After retiring a project, delete its
-status file to drop it from the page.
+Anyone can open the page, and public repos' links include their preview key, so
+they open in one click. Private repos (the reconciler asks GitHub) are listed
+without the key: a device needs the keyed link from the PR comment once. Their PR
+titles and branch names are still shown. Two optional settings change this:
+
+- `"locked": true` in `/etc/pr-preview/index.json` puts the page behind the same
+  cookie gate as the previews, with its own `index_key`, and shows every project's
+  keyed links. `setup-root.sh` prints the page's link, with the key if it is locked.
+- `"private": true` or `false` in a project's config overrides what GitHub says.
+
+Changes take effect on the next reconcile. Without `index.json` there is no index
+page. After retiring a project, delete its status file to drop it from the page.
 
 ## Files
 

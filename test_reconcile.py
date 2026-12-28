@@ -94,16 +94,25 @@ class IndexTest(ReconcilerTestCase):
     SHA, OLD = "a" * 40, "b" * 40
 
     def publish(self, containers: dict, failed: dict | None = None, title: str = "A title",
-                index: bool = True) -> str:
-        cfg = self.config("0123abcd")
+                index: bool = True, reload_ok: bool = True, project: dict | None = None,
+                visibility: str | None = "PUBLIC",
+                **index_settings) -> str:
+        cfg = self.config("0123abcd", **(project or {}))
         if index:
             (self.dir / "index.json").write_text(json.dumps({
                 "host": "index.preview.example.test", "index_key": "indexkey",
-                "dir": str(self.dir),
+                "dir": str(self.dir), **index_settings,
             }))
         prs = {7: {"sha": self.SHA, "branch": "b", "title": title}}
+        self.reload = mock.Mock(return_value=mock.Mock() if reload_ok else None)
+
+        def run(cmd):
+            if cmd[0] == "gh":
+                return visibility and mock.Mock(stdout=visibility + "\n")
+            return self.reload(cmd)
+
         with (mock.patch.object(reconcile, "running_previews", return_value=containers),
-              mock.patch.object(reconcile, "try_run") as self.reload):
+              mock.patch.object(reconcile, "try_run", side_effect=run)):
             reconcile.publish_index(cfg, prs, failed or {})
         page = self.dir / "www" / "index.html"
         return page.read_text() if page.exists() else ""
@@ -146,10 +155,45 @@ class IndexTest(ReconcilerTestCase):
         self.assertIn("No open PRs", page)
 
     def test_gate_uses_the_index_key(self):
-        self.publish(self.container(self.SHA))
+        self.publish(self.container(self.SHA), locked=True)
         block = (self.dir / "00-index.caddy").read_text()
         self.assertIn("pp=indexkey; Path=/", block)
         self.assertNotIn("0123abcd", block)
+
+    def test_open_page_has_no_gate(self):
+        self.publish({}, locked=False)
+        block = (self.dir / "00-index.caddy").read_text()
+        self.assertNotIn("pp=", block)
+        self.assertNotIn("401", block)
+        self.assertIn("file_server", block)
+
+    def test_open_page_leaves_out_private_keys(self):
+        up = self.container(self.SHA)
+        for project, visibility, shown in (
+            ({}, "PUBLIC", True), ({}, "PRIVATE", False), ({}, None, False),
+            ({"private": False}, "PRIVATE", True), ({"private": True}, "PUBLIC", False),
+        ):
+            with self.subTest(project=project, visibility=visibility):
+                page = self.publish(up, project=project, visibility=visibility)
+                self.assertEqual("?pp=0123abcd" in page, shown)
+                self.assertIn('href="https://demo-pr-7.preview.example.test/', page)
+
+    def test_unlocking_hides_keys_in_status_files_from_older_versions(self):
+        self.publish(self.container(self.SHA))
+        status = json.loads((self.dir / "status" / "demo.json").read_text())
+        del status["private"]
+        status["project"] = "older"
+        (self.dir / "status" / "older.json").write_text(json.dumps(status))
+        self.assertNotIn("0123abcd", self.publish({}, locked=False))
+
+    def test_private_keys_wait_for_the_lock(self):
+        up = self.container(self.SHA)
+        self.publish(up, visibility="PRIVATE")
+        with self.assertRaises(RuntimeError):
+            self.publish(up, visibility="PRIVATE", locked=True, reload_ok=False)
+        self.assertNotIn("0123abcd", (self.dir / "www" / "index.html").read_text())
+        self.assertIn("0123abcd", self.publish(up, visibility="PRIVATE", locked=True))
+        self.reload.assert_called_once()  # the failed reload is retried
 
     def test_no_index_config_means_no_page(self):
         self.assertEqual(self.publish({}, index=False), "")

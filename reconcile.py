@@ -87,6 +87,8 @@ class Config:
         self.preview_key: str = check_key(path, "preview_key", raw["preview_key"])
         self.caddy_dir: Path = Path(raw["caddy_dir"])    # e.g. /etc/caddy/preview
         self.state_dir: Path = Path(raw["state_dir"]).expanduser()
+        # Private projects' preview keys stay off an unlocked index page.
+        self.private: bool | None = raw.get("private")  # None: ask GitHub
         self.env: dict = raw.get("env", {})         # extra container env vars
         # Passed to docker build. They stay in the image history, so nothing secret.
         self.build_args: dict = raw.get("build_args", {})
@@ -144,6 +146,13 @@ def open_prs(cfg: Config) -> dict[int, dict]:
             "sha": pr["headRefOid"], "branch": pr["headRefName"], "title": pr["title"],
         }
     return prs
+
+
+def is_private(cfg: Config) -> bool:
+    if cfg.private is not None:
+        return cfg.private
+    res = try_run(["gh", "repo", "view", cfg.repo, "--json", "visibility", "-q", ".visibility"])
+    return res is None or res.stdout.strip() != "PUBLIC"  # can't tell: keep the key off the page
 
 
 COMMENT_MARKER_TMPL = "<!-- pr-preview:{project} -->"
@@ -301,6 +310,8 @@ class IndexConfig:
         if not re.fullmatch(r"[A-Za-z0-9.-]+", self.host):
             raise ValueError(f"{path}: invalid host {self.host!r}")
         self.key: str = check_key(path, "index_key", raw["index_key"])
+        # Unlocked, anyone can open the page. The key is kept for locking it again.
+        self.locked: bool = raw.get("locked", False)
         self.dir: Path = Path(raw["dir"])   # holds status/ and www/
 
 
@@ -335,7 +346,8 @@ def project_status(cfg: Config, prs: dict[int, dict], failed: dict[str, str]) ->
             ).isoformat() if running else None,
         })
     return {
-        "project": cfg.project, "repo": cfg.repo, "previews": previews,
+        "project": cfg.project, "repo": cfg.repo, "private": is_private(cfg),
+        "previews": previews,
         "checked": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
@@ -397,13 +409,15 @@ def time_tag(iso: str, cls: str = "") -> str:
     return f'<time class="{cls}" datetime="{iso}">{when:%Y-%m-%d %H:%M} UTC</time>'
 
 
-def render_index(statuses: list[dict]) -> str:
+def render_index(statuses: list[dict], locked: bool) -> str:
     esc = html.escape  # titles and branch names are free text from GitHub
     sections = []
     for st in sorted(statuses, key=lambda st: st["project"]):
         repo_url = f"https://github.com/{esc(st['repo'])}"
+        show_key = locked or st.get("private", True) is False
         items = []
         for p in st["previews"]:
+            url = p["url"] if show_key or not p["url"] else p["url"].split("?")[0]
             details = [f'<span class="{"good" if p["status"] == "running" else "bad"}">'
                        f'{esc(p["status"])}</span>',
                        esc(p["branch"]), f'<code>{esc(p["sha"][:7])}</code>']
@@ -411,7 +425,9 @@ def render_index(statuses: list[dict]) -> str:
                 if p["live_sha"] != p["sha"]:
                     details.append(f'still serving <code>{esc(p["live_sha"][:7])}</code>')
                 details.append(f'deployed {time_tag(p["deployed"])}')
-            link = (f'<a class="open" rel="noreferrer" href="{esc(p["url"])}" '
+                if not show_key:
+                    details.append("first visit needs the link in the PR comment")
+            link = (f'<a class="open" rel="noreferrer" href="{esc(url)}" '
                     f'aria-label="Open preview of PR {p["pr"]}">Open preview</a>'
                     if p["url"] else "")
             items.append(
@@ -440,17 +456,41 @@ def publish_index(cfg: Config, prs: dict[int, dict], failed: dict[str, str]) -> 
         write_atomic(status_dir / f"{cfg.project}.json",
                      json.dumps(project_status(cfg, prs, failed), indent=2))
         statuses = [json.loads(f.read_text()) for f in status_dir.glob("*.json")]
-        write_atomic(www / "index.html", render_index(statuses))
+        page = render_index(statuses, index.locked)
+        # A page holding private keys must never be up without the lock, so
+        # lock before writing it, and unlock only after replacing it.
+        if index.locked:
+            update_index_site(cfg, index)
+            write_atomic(www / "index.html", page)
+        else:
+            write_atomic(www / "index.html", page)
+            update_index_site(cfg, index)
+
+
+INDEX_OPEN_TMPL = """\
+# managed by pr-preview reconciler -- do not edit (regenerated each deploy)
+{host} {{
+{body}
+}}
+"""
+
+
+def update_index_site(cfg: Config, index: IndexConfig) -> None:
+    """Write the index page's Caddy block and reload if it changed; raise if that fails."""
+    body = f"\t\theader Cache-Control no-cache\n\t\troot * {index.dir / 'www'}\n\t\tfile_server"
+    if index.locked:
         block = CADDY_TMPL.format(
-            host=index.host, key=index.key, cookie_attrs="; HttpOnly",
-            body=f"\t\theader Cache-Control no-cache\n\t\troot * {www}\n\t\tfile_server",
+            host=index.host, key=index.key, cookie_attrs="; HttpOnly", body=body,
             hint="PR preview index: open the link that carries ?pp=<key>.",
         )
-        if write_if_changed(cfg.caddy_dir / "00-index.caddy", block):
-            if try_run(cfg.caddy_reload) is None:
-                log("WARNING: caddy reload failed; index site block is not live")
-            else:
-                log(f"index page live at {index.host}")
+    else:
+        block = INDEX_OPEN_TMPL.format(host=index.host, body=body.replace("\t\t", "\t"))
+    path = cfg.caddy_dir / "00-index.caddy"
+    if write_if_changed(path, block):
+        if try_run(cfg.caddy_reload) is None:
+            path.unlink()  # so the next run tries again
+            raise RuntimeError("caddy reload failed")
+        log(f"index page live at {index.host} ({'locked' if index.locked else 'open to anyone'})")
 
 
 # ---------------------------------------------------------------- reconcile

@@ -94,7 +94,8 @@ python3 - <<'PY'
 import json
 with open("/etc/pr-preview/index.json") as f:
     cfg = json.load(f)
-print(f"Index page (up after the next reconcile): https://{cfg['host']}/?pp={cfg['index_key']}")
+query = f"?pp={cfg['index_key']}" if cfg.get("locked") else ""
+print(f"Index page (up after the next reconcile): https://{cfg['host']}/{query}")
 PY
 echo
 echo "Done. Useful commands:"

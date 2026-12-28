@@ -15,3 +15,5 @@ Read README.md first: it covers architecture, conventions and operations.
   working, so give new settings a default or migrate them in `setup-root.sh`.
 - **`reconcile.py` stays stdlib-only**, Python 3.10+. Run `python3 -m unittest`.
 - Update README.md in the same PR when behavior changes.
+- **Default to convenience.** Protect what needs it (private repos' previews, secrets, the
+  production host), and don't add locks, settings or steps beyond that.
