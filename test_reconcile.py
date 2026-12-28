@@ -69,6 +69,14 @@ class GateTest(ReconcilerTestCase):
         self.assertNotIn("0123abcd", block)
         self.assertEqual(cfg.url(7), "https://demo-pr-7.preview.example.test/")
 
+    def test_reloads_do_not_cut_websockets(self):
+        for locked in (True, False):
+            with self.subTest(locked=locked):
+                cfg = self.config("0123abcd", locked=locked)
+                write_caddy_block(cfg, 7)
+                self.assertRegex(cfg.caddy_file(7).read_text(),
+                                 r"reverse_proxy localhost:15007 \{\s+stream_close_delay 24h\s+\}")
+
     def test_changing_the_lock_rewrites_the_site_block(self):
         self.assertTrue(write_caddy_block(self.config("0123abcd"), 7))
         self.assertFalse(write_caddy_block(self.config("0123abcd", locked=True), 7))
