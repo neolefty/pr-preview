@@ -102,9 +102,10 @@ a preview's connections open for a day after a reload. A connection still ends w
 own preview is replaced or removed. Sites in `/etc/caddy/Caddyfile` are cut off unless
 their `reverse_proxy` has the same line.
 
-Changing this setting, or installing the version that added it, rewrites the blocks of
-running previews. That causes one reload per project on its next run, which drops open
-connections one last time, so install it when nobody is using a preview.
+Installing the version that added this rewrites the blocks of running previews. That
+causes one reload per project on its next run, which drops open connections one last
+time, so install it when nobody is using a preview. A PR whose latest push failed keeps
+its old block, and so its old behavior, until a push succeeds.
 
 ## Index page
 
