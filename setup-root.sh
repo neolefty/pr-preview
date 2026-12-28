@@ -10,6 +10,10 @@
 set -euo pipefail
 
 PROJECT="${1:-officer-votes}"
+if [ "$PROJECT" = index ]; then
+    echo "'index' is the page listing all projects; pass a project name" >&2
+    exit 1
+fi
 RUN_USER="${SUDO_USER:?run via sudo so SUDO_USER identifies the unprivileged run user}"
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 
@@ -64,6 +68,16 @@ print(f"   exists; migrated domain {old!r} -> host_template {cfg['host_template'
 PY
 fi
 
+echo "== Index page (lists every project's previews)"
+install -d -o "$RUN_USER" -g "$RUN_USER" /var/lib/pr-preview
+if [ ! -f /etc/pr-preview/index.json ]; then
+    KEY="$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')"
+    sed "s/__INDEX_KEY__/$KEY/" "$SRC_DIR/config.index.json" > /etc/pr-preview/index.json
+    echo "   created /etc/pr-preview/index.json"
+else
+    echo "   exists; leaving as-is"
+fi
+
 echo "== systemd units"
 install -m 644 "$SRC_DIR/pr-preview@.service" "$SRC_DIR/pr-preview@.timer" /etc/systemd/system/
 systemctl daemon-reload
@@ -75,6 +89,14 @@ systemctl reload caddy
 echo "== Enabling timer"
 systemctl enable --now "pr-preview@$PROJECT.timer"
 
+echo
+python3 - <<'PY'
+import json
+with open("/etc/pr-preview/index.json") as f:
+    cfg = json.load(f)
+query = f"?pp={cfg['index_key']}" if cfg.get("locked") else ""
+print(f"Index page (up after the next reconcile): https://{cfg['host']}/{query}")
+PY
 echo
 echo "Done. Useful commands:"
 echo "  systemctl start pr-preview@$PROJECT.service   # run reconcile right now"

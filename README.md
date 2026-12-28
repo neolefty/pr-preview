@@ -28,6 +28,7 @@ Each run:
    `git archive | docker build -`, starts a resource-capped container, writes
    a Caddy site block, and upserts the sticky PR comment.
 5. Reloads Caddy if any site block changed; prunes unused preview images.
+6. Updates the index page (below).
 
 There is no webhook, runner, or daemon — just `gh`, `git`, `docker`, and one
 timer. A SHA that fails to build is recorded in the state dir and not retried
@@ -84,19 +85,43 @@ test apps; don't point previews at anything that trusts cookies on
 `beechersoftware.com`. Full isolation would need a separate registrable domain
 for previews (ideally on the Public Suffix List).
 
+## Index page
+
+`https://index.preview.beechersoftware.com/` lists every project's
+open PRs with their status and links to the PR and the preview. It is a static
+file: each project's run writes `/var/lib/pr-preview/status/<project>.json`, then
+renders `/var/lib/pr-preview/www/index.html` from all of those files, and Caddy
+serves it. "Checked" turns red after 15 minutes without a finished run, which
+means a stuck timer, a failing run or a very long build.
+
+Anyone can open the page, and public repos' links include their preview key, so
+they open in one click. Private repos (the reconciler asks GitHub) are listed
+without the key: a device needs the keyed link from the PR comment once. Their PR
+titles and branch names are still shown. Two optional settings change this:
+
+- `"locked": true` in `/etc/pr-preview/index.json` puts the page behind the same
+  cookie gate as the previews, with its own `index_key`, and shows every project's
+  keyed links. `setup-root.sh` prints the page's link, with the key if it is locked.
+- `"private": true` or `false` in a project's config overrides what GitHub says.
+
+Changes take effect on the next reconcile. Without `index.json` there is no index
+page. After retiring a project, delete its status file to drop it from the page.
+
 ## Files
 
 | File | Purpose | Installed to |
 |---|---|---|
 | `reconcile.py` | the reconciler (Python stdlib only) | `/opt/pr-preview/` |
 | `config.<project>.json` | per-project settings template | `/etc/pr-preview/<project>.json` |
+| `config.index.json` | index page settings template | `/etc/pr-preview/index.json` |
 | `pr-preview@.service` / `.timer` | systemd template units, instance = project | `/etc/systemd/system/` |
-| `test_reconcile.py` | tests for the access gate | not installed |
+| `test_reconcile.py` | tests for the access gate and index page | not installed |
 | `setup-root.sh` | idempotent one-time root install | run via `sudo` |
 
 Host-side pieces created by setup: `/etc/caddy/preview/` (reconciler-writable
 site blocks, imported by one line appended to `/etc/caddy/Caddyfile`), a
-sudoers rule allowing only `systemctl reload caddy`, and the state dir
+sudoers rule allowing only `systemctl reload caddy`, `/var/lib/pr-preview/` (index
+page), and the state dir
 `~/.local/state/pr-preview/<project>/` (bare clone, lock, failed-build list).
 
 ## Host requirements

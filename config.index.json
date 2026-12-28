@@ -1,0 +1,7 @@
+{
+  "//": "Template for /etc/pr-preview/index.json, the page listing every project's previews. setup-root.sh copies it there, replacing __INDEX_KEY__ with a generated secret. Nothing else here is secret.",
+  "host": "index.preview.beechersoftware.com",
+  "locked": false,
+  "index_key": "__INDEX_KEY__",
+  "dir": "/var/lib/pr-preview"
+}
