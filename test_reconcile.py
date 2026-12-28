@@ -3,7 +3,9 @@
 import json
 import re
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -106,6 +108,166 @@ class GateTest(ReconcilerTestCase):
         self.assertFalse((self.dir / "state.json").exists())
 
 
+class HealthTest(ReconcilerTestCase):
+    """wait_until_healthy against a real local server, with a scripted container."""
+
+    def serve(self, status: int) -> int:
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(status if self.path == "/" else 204)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server.server_port
+
+    def wait(self, port: int, containers=(("running", 0),), **extra) -> str | None:
+        cfg = self.config("0123abcd", port_base=port - 7, **{"health_timeout": 0.1, **extra})
+        self.inspected = 0
+
+        def inspect(cfg, pr):
+            self.inspected += 1
+            return containers[min(self.inspected, len(containers)) - 1]
+
+        with (mock.patch.object(reconcile, "inspect_container", side_effect=inspect),
+              mock.patch.object(reconcile, "SETTLE", 0.02),
+              mock.patch.object(reconcile, "PROBE_TIMEOUT", 0.05),
+              mock.patch.object(reconcile.time, "sleep",
+                                side_effect=lambda s: threading.Event().wait(s / 50))):
+            return reconcile.wait_until_healthy(cfg, 7)
+
+    def test_defaults_suit_configs_without_the_settings(self):
+        cfg = self.config("0123abcd")
+        self.assertEqual((cfg.health_path, cfg.health_timeout), ("/", 60))
+        for path in ("", "healthz", "/a b", "/a\r\nX: y"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.config("0123abcd", health_path=path)
+
+    def test_success_and_redirects_are_healthy(self):
+        for status in (200, 302):
+            with self.subTest(status=status):
+                self.assertIsNone(self.wait(self.serve(status)))
+
+    def test_errors_are_not_healthy(self):
+        for status in (404, 500, 502):
+            with self.subTest(status=status):
+                self.assertIn(f"HTTP {status}", self.wait(self.serve(status)))
+
+    def test_uses_the_configured_path(self):
+        self.assertIsNone(self.wait(self.serve(500), health_path="/healthz"))
+
+    def test_hung_app_times_out(self):
+        listener = HTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)  # never accepts
+        self.addCleanup(listener.server_close)
+        self.assertIn("no response", self.wait(listener.server_port))
+
+    def test_crash_loop_ends_the_wait_early(self):
+        problem = self.wait(self.serve(500), [("running", n) for n in range(9)],
+                            health_timeout=60)
+        self.assertEqual(problem, "the app keeps crashing")
+
+    def test_answering_between_crashes_is_not_healthy(self):
+        problem = self.wait(self.serve(200), [("running", n) for n in range(9)])
+        self.assertEqual(problem, "the app keeps crashing")
+
+    def test_earlier_restarts_do_not_count(self):
+        self.assertIsNone(self.wait(self.serve(200), [("running", 9)]))
+
+
+class ReconcileTest(ReconcilerTestCase):
+    SHA, OLD = "a" * 40, "b" * 40
+
+    def reconcile(self, container: tuple[str, str] | None, problem: str | None = None,
+                  state: dict | None = None, started: bool = True) -> None:
+        """One run with PR 7 at SHA; container is (sha, state) of what is there already."""
+        cfg = self.config("0123abcd")
+        if state is not None:
+            (self.dir / "state.json").write_text(json.dumps(state))
+        actual = {7: {"sha": container[0], "state": container[1]}} if container else {}
+        patches = {
+            "open_prs": mock.Mock(return_value={7: {"sha": self.SHA, "branch": "b"}}),
+            "running_previews": mock.Mock(return_value=actual),
+            "build_image": mock.Mock(return_value="tag"),
+            "start_container": mock.Mock(return_value=started),
+            "wait_until_healthy": mock.Mock(
+                **({"side_effect": problem} if isinstance(problem, type)
+                   else {"return_value": problem})),
+            "stop_container": mock.Mock(),
+            "upsert_comment": mock.Mock(),
+            "try_run": mock.Mock(),
+        }
+        self.mocks = patches
+        with (mock.patch.multiple(reconcile, **patches),
+              mock.patch.object(reconcile.subprocess, "run")):
+            reconcile.reconcile(cfg)
+
+    def saved(self) -> dict:
+        return json.loads((self.dir / "state.json").read_text())
+
+    def comment(self) -> str:
+        self.mocks["upsert_comment"].assert_called_once()
+        return self.mocks["upsert_comment"].call_args.args[2]
+
+    def assert_left_alone(self):
+        for name in ("build_image", "wait_until_healthy", "upsert_comment"):
+            self.mocks[name].assert_not_called()
+
+    def test_healthy_app_is_deployed_and_then_left_alone(self):
+        self.reconcile(None)
+        self.assertIn("Deployed `aaaaaaa`", self.comment())
+        self.assertEqual(self.saved(), {"failed": {}, "healthy": {"7": self.SHA}})
+        self.reconcile((self.SHA, "running"))
+        self.assert_left_alone()
+
+    def test_failed_app_is_stopped_and_stays_failed(self):
+        self.reconcile((self.OLD, "running"), "the app keeps crashing",
+                       {"failed": {}, "healthy": {"7": self.OLD}})
+        self.assertIn("is down: the app keeps crashing", self.comment())
+        self.assertIn("docker logs pp-demo-pr7", self.comment())
+        self.assertNotIn("Deployed", self.comment())
+        self.mocks["stop_container"].assert_called_once()
+        self.assertEqual(self.saved(), {"failed": {"7": self.SHA}, "healthy": {}})
+        for state in ("exited", "running"):  # running: stopping it didn't work
+            with self.subTest(state=state):
+                self.reconcile((self.SHA, state))
+                self.assert_left_alone()
+                self.assertEqual(self.saved()["failed"], {"7": self.SHA})
+
+    def test_new_push_after_a_failure_is_deployed(self):
+        self.reconcile((self.OLD, "exited"), state={"failed": {"7": self.OLD}})
+        self.assertEqual(self.saved(), {"failed": {}, "healthy": {"7": self.SHA}})
+
+    def test_run_cut_short_during_the_check_is_checked_again(self):
+        # Same SHA as an earlier healthy container, which must not vouch for the new one.
+        with self.assertRaises(KeyboardInterrupt):
+            self.reconcile(None, KeyboardInterrupt, {"failed": {}, "healthy": {"7": self.SHA}})
+        self.reconcile((self.SHA, "running"), "the app keeps crashing")
+        self.mocks["build_image"].assert_not_called()
+        self.assertIn("is down", self.comment())
+
+    def test_running_preview_from_an_older_version_is_checked_not_rebuilt(self):
+        self.reconcile((self.SHA, "running"), state={"failed": {}})
+        self.mocks["build_image"].assert_not_called()
+        self.assertEqual(self.saved()["healthy"], {"7": self.SHA})
+
+    def test_app_that_starts_crashing_later_is_checked_again(self):
+        self.reconcile((self.SHA, "restarting"), "the app keeps crashing",
+                       {"failed": {}, "healthy": {"7": self.SHA}})
+        self.mocks["build_image"].assert_not_called()
+        self.assertEqual(self.saved(), {"failed": {"7": self.SHA}, "healthy": {}})
+
+    def test_container_that_cannot_start_is_not_checked(self):
+        self.reconcile(None, started=False)
+        self.mocks["wait_until_healthy"].assert_not_called()
+        self.assertIn("port 15007 already in use", self.comment())
+        self.assertEqual(self.saved()["failed"], {"7": self.SHA})
+
+
 class IndexTest(ReconcilerTestCase):
     SHA, OLD = "a" * 40, "b" * 40
 
@@ -148,6 +310,13 @@ class IndexTest(ReconcilerTestCase):
         self.assertIn("deploy failed", page)
         self.assertIn("still serving <code>bbbbbbb</code>", page)
         self.assertIn("Open preview", page)
+
+    def test_failed_app_is_named_and_not_linked(self):
+        for state in ("exited", "running"):
+            with self.subTest(state=state):
+                page = self.publish(self.container(self.SHA, state), {"7": self.SHA})
+                self.assertIn("app failed to start", page)
+                self.assertNotIn("Open preview", page)
 
     def test_no_preview_link_when_nothing_is_running(self):
         for containers in ({}, self.container(self.SHA, "exited")):

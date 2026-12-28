@@ -26,14 +26,43 @@ Each run:
 3. Tears down previews whose PR closed (container + data volume + Caddy block).
 4. For each PR whose head SHA isn't already running: fetches `pull/<n>/head`
    into a bare clone, builds the repo's own `Dockerfile` via
-   `git archive | docker build -`, starts a resource-capped container, writes
-   a Caddy site block, and upserts the sticky PR comment.
-5. Reloads Caddy if any site block changed; prunes unused preview images.
-6. Updates the index page (below).
+   `git archive | docker build -`, starts a resource-capped container and writes
+   a Caddy site block.
+5. Reloads Caddy if any site block changed.
+6. Waits for the new containers to answer ([Health check](#health-check)) and
+   upserts each sticky PR comment with the result.
+7. Prunes unused preview images and updates the index page (below).
 
 There is no webhook, runner, or daemon — just `gh`, `git`, `docker`, and one
-timer. A SHA that fails to build is recorded in the state dir and not retried
-until a new push (the PR comment says so).
+timer. A SHA that fails to build or to answer is recorded in the state dir and not
+retried until a new push (the PR comment says so).
+
+## Health check
+
+The PR comment says "Deployed" only once the app has answered on its local port with
+a 2xx or 3xx status, and still does 3 seconds later without having restarted. If
+that doesn't happen within the timeout, or the container restarts three times, the
+comment says the preview is down and why, and the index page says "app failed to
+start". The container is stopped but kept for its logs. The version it replaced is
+already gone, so the link gives a 502 until the next push.
+
+Two optional settings in a project's config:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `health_path` | `"/"` | the path to request; redirects are not followed |
+| `health_timeout` | `60` | seconds to wait for a good answer |
+
+All of a run's new containers are checked at the same time, after its builds, so slow
+apps delay the run by one timeout at most, not one each.
+
+PR comments never quote the app's logs, because repos can be public and logs can hold
+secrets. The comment gives the command to read them on the host:
+`docker logs pp-<project>-pr<n>`.
+
+A preview that passed isn't checked again unless Docker reports it restarting or
+stopped. One that hasn't passed, because the run was cut short or it was started by a
+version without health checks, is checked on the next run without a rebuild.
 
 ## Naming & port conventions
 
@@ -125,14 +154,15 @@ page. After retiring a project, delete its status file to drop it from the page.
 | `config.<project>.json` | per-project settings template | `/etc/pr-preview/<project>.json` |
 | `config.index.json` | index page settings template | `/etc/pr-preview/index.json` |
 | `pr-preview@.service` / `.timer` | systemd template units, instance = project | `/etc/systemd/system/` |
-| `test_reconcile.py` | tests for the access gate and index page | not installed |
+| `test_reconcile.py` | tests for the reconciler | not installed |
 | `setup-root.sh` | idempotent one-time root install | run via `sudo` |
 
 Host-side pieces created by setup: `/etc/caddy/preview/` (reconciler-writable
 site blocks, imported by one line appended to `/etc/caddy/Caddyfile`), a
 sudoers rule allowing only `systemctl reload caddy`, `/var/lib/pr-preview/` (index
 page), and the state dir
-`~/.local/state/pr-preview/<project>/` (bare clone, lock, failed-build list).
+`~/.local/state/pr-preview/<project>/` (bare clone, lock, and `state.json`: which
+SHAs failed and which passed the health check).
 
 ## Host requirements
 
@@ -170,11 +200,16 @@ cd ~/source/pr-preview && git pull && sudo bash setup-root.sh
 That re-copies the script; everything else is idempotent.
 
 To force a rebuild of one PR: `docker rm -f pp-officer-votes-pr<n>` and wait
-for (or start) the next reconcile. To wipe a preview's election data:
+for (or start) the next reconcile. If that SHA is marked failed, also delete the
+project's `state.json` in the state dir while no reconcile is running; the project's
+failed PRs are then rebuilt and its running previews checked again. To wipe a preview's election data:
 remove its container, then `docker volume rm ppdata-officer-votes-pr<n>`.
 
 ## Troubleshooting
 
+- **"Preview is down" on the PR**: the app crashed or didn't answer. Run
+  `docker logs pp-<project>-pr<n>` on the host. If it works but answers `/` with an
+  error or needs longer to start, set `health_path` or `health_timeout`.
 - **No preview appears**: `journalctl -u pr-preview@officer-votes` — most
   likely a docker build failure (logged, and noted on the PR) or `gh` auth.
 - **Caddy reload fails**: the generated blocks are validated implicitly by
@@ -190,7 +225,8 @@ remove its container, then `docker volume rm ppdata-officer-votes-pr<n>`.
 ## Porting to another project
 
 1. Add a root `Dockerfile` (and `.dockerignore`) to the project that builds
-   and serves the whole app on one port.
+   and serves the whole app on one port, answering `/` with a 2xx or 3xx status
+   within a minute of starting (or set `health_path` and `health_timeout`).
 2. Add `config.<project>.json` here: repo slug, the shared `host_template`
    (must contain `{project}` and `{pr}`), a
    fresh `port_base` at least 1000 away from other projects on the same host,
