@@ -183,7 +183,7 @@ class IndexTest(ReconcilerTestCase):
         self.assertNotIn("401", block)
         self.assertIn("file_server", block)
 
-    def test_open_page_leaves_out_private_keys(self):
+    def test_open_page_leaves_out_private_preview_links(self):
         up = self.container(self.SHA)
         for project, visibility, shown in (
             ({}, "PUBLIC", True), ({}, "PRIVATE", False), ({}, None, False),
@@ -192,14 +192,14 @@ class IndexTest(ReconcilerTestCase):
             with self.subTest(project=project, visibility=visibility):
                 page = self.publish(up, project=project, visibility=visibility)
                 self.assertEqual("?pp=0123abcd" in page, shown)
-                self.assertIn('href="https://demo-pr-7.preview.example.test/', page)
+                self.assertEqual("Open preview" in page, shown)
+                self.assertEqual("demo-pr-7.preview.example.test" in page, shown)
+                self.assertEqual("link is in the PR comment" in page, not shown)
 
-    def test_unlocked_previews_need_no_first_visit_link(self):
+    def test_unlocked_private_previews_are_linked(self):
         up = self.container(self.SHA)
-        hint = "first visit needs"
-        self.assertIn(hint, self.publish(up, visibility="PRIVATE"))
         page = self.publish(up, visibility="PRIVATE", project={"locked": False})
-        self.assertNotIn(hint, page)
+        self.assertNotIn("link is in the PR comment", page)
         self.assertIn('href="https://demo-pr-7.preview.example.test/"', page)
 
     def test_unlocking_hides_keys_in_status_files_from_older_versions(self):

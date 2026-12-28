@@ -105,9 +105,9 @@ means a stuck timer, a failing run or a very long build.
 
 Anyone can open the page, and public repos' links include their preview key (if
 the project is locked), so they open in one click. Private repos (the reconciler
-asks GitHub) are listed without the key: unless the project is unlocked, a device
-needs the keyed link from the PR comment once. Their PR titles and branch names
-are still shown. Two optional settings change this:
+asks GitHub) are listed without a preview link unless the project is unlocked: open
+those from the keyed link in the PR comment. Their PR titles and branch names are
+still shown. Two optional settings change this:
 
 - `"locked": true` in `/etc/pr-preview/index.json` puts the page behind the same
   cookie gate as the previews, with its own `index_key`, and shows every project's

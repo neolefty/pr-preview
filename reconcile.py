@@ -432,7 +432,8 @@ def render_index(statuses: list[dict], locked: bool) -> str:
         show_key = locked or st.get("private", True) is False
         items = []
         for p in st["previews"]:
-            url = p["url"] if show_key or not p["url"] else p["url"].split("?")[0]
+            # Without its key, a locked preview's link only leads to a locked page.
+            openable = p["url"] and (show_key or "?" not in p["url"])
             details = [f'<span class="{"good" if p["status"] == "running" else "bad"}">'
                        f'{esc(p["status"])}</span>',
                        esc(p["branch"]), f'<code>{esc(p["sha"][:7])}</code>']
@@ -440,11 +441,11 @@ def render_index(statuses: list[dict], locked: bool) -> str:
                 if p["live_sha"] != p["sha"]:
                     details.append(f'still serving <code>{esc(p["live_sha"][:7])}</code>')
                 details.append(f'deployed {time_tag(p["deployed"])}')
-                if url != p["url"]:  # the key was left out
-                    details.append("first visit needs the link in the PR comment")
-            link = (f'<a class="open" rel="noreferrer" href="{esc(url)}" '
+                if not openable:
+                    details.append("preview link is in the PR comment")
+            link = (f'<a class="open" rel="noreferrer" href="{esc(p["url"])}" '
                     f'aria-label="Open preview of PR {p["pr"]}">Open preview</a>'
-                    if p["url"] else "")
+                    if openable else "")
             items.append(
                 f'<li><div><a href="{repo_url}/pull/{p["pr"]}">#{p["pr"]} {esc(p["title"])}</a>'
                 f'<br><span class="meta">{" · ".join(details)}</span></div>{link}</li>')
