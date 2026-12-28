@@ -46,7 +46,11 @@ if [ ! -f "/etc/pr-preview/$PROJECT.json" ]; then
     KEY="$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')"
     sed "s/__PREVIEW_KEY__/$KEY/" "$SRC_DIR/config.$PROJECT.json" \
         > "/etc/pr-preview/$PROJECT.json"
-    echo "   created with preview key: $KEY"
+    if grep -q __PREVIEW_KEY__ "$SRC_DIR/config.$PROJECT.json"; then
+        echo "   created with preview key: $KEY"
+    else
+        echo "   created"
+    fi
 else
     # Keep the existing key and settings, but migrate a pre-host_template
     # config: the reconciler installed above expects host_template.
@@ -55,7 +59,7 @@ import json, sys
 cfg_path, tmpl_path = sys.argv[1:]
 with open(cfg_path) as f:
     cfg = json.load(f)
-if "host_template" in cfg:
+if "host_template" in cfg or not cfg.get("preview", True):
     print("   exists; leaving as-is")
     sys.exit(0)
 with open(tmpl_path) as f:
