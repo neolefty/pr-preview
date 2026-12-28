@@ -127,6 +127,19 @@ test apps; don't point previews at anything that trusts cookies on
 `beechersoftware.com`. Full isolation would need a separate registrable domain
 for previews (ideally on the Public Suffix List).
 
+## WebSockets
+
+Adding or removing a preview reloads Caddy, and a reload normally closes every open
+WebSocket on every site. The generated blocks set `stream_close_delay 24h`, which keeps
+a preview's connections open for a day after a reload. A connection still ends when its
+own preview is replaced or removed. Sites in `/etc/caddy/Caddyfile` are cut off unless
+their `reverse_proxy` has the same line.
+
+Installing the version that added this rewrites the blocks of running previews. That
+causes one reload per project on its next run, which drops open connections one last
+time, so install it when nobody is using a preview. A PR whose latest push failed keeps
+its old block, and so its old behavior, until a push succeeds.
+
 ## Index page
 
 `https://index.preview.beechersoftware.com/` lists every project's

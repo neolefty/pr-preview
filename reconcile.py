@@ -369,22 +369,29 @@ OPEN_TMPL = """\
 """
 
 
+# Any config reload makes Caddy close every proxied WebSocket, on all sites, after this
+# delay (default: at once). Long, so that deploying one PR doesn't cut off the others.
+STREAM_CLOSE_DELAY = "24h"
+
+
 def write_caddy_block(cfg: Config, pr: int) -> bool:
     """Write the per-PR Caddy site block. Returns True if the file changed."""
-    proxy = f"reverse_proxy localhost:{cfg.port(pr)}"
+    indent = "\t\t" if cfg.locked else "\t"
+    proxy = (f"{indent}reverse_proxy localhost:{cfg.port(pr)} {{\n"
+             f"{indent}\tstream_close_delay {STREAM_CLOSE_DELAY}\n{indent}}}")
     if cfg.locked:
         # The gate cookie is deliberately not HttpOnly: the app reads it so links it
         # hands out (e.g. an invite link) can carry ?pp=<key> and open on other devices.
         content = CADDY_TMPL.format(
             host=cfg.host(pr), key=cfg.preview_key, cookie_attrs="",
-            body=f"\t\t{proxy}",
+            body=proxy,
             hint="PR preview gate: open the preview link from the pull request comment "
                  "(it carries ?pp=<key>).",
         )
     else:
         # Without the gate, crawlers can get in; keep previews out of search results.
         content = OPEN_TMPL.format(
-            host=cfg.host(pr), body=f"\theader X-Robots-Tag noindex\n\t{proxy}")
+            host=cfg.host(pr), body=f"\theader X-Robots-Tag noindex\n{proxy}")
     return write_if_changed(cfg.caddy_file(pr), content)
 
 
